@@ -8,7 +8,12 @@
         {
             "type": "PasswordTextBox",
             "name": "PIN",
-            "caption": "PIN für Basic-Auth (leer = ohne Anmeldung)"
+            "caption": "Passwort der Webseite (Basic-Auth, leer = ohne Anmeldung)"
+        },
+        {
+            "type": "PasswordTextBox",
+            "name": "ApiKey",
+            "caption": "API-Key für Fremdsysteme (Header X-API-Key oder Bearer, nur /api/…)"
         },
         {
             "type": "List",
@@ -35,6 +40,50 @@
             ]
         },
         {
+            "type": "List",
+            "name": "Catalog",
+            "caption": "Freigabeliste: Geräte, die der Kunde selbst in Szenen aufnehmen und herausnehmen darf (Name wie in der Visu)",
+            "rowCount": 12,
+            "add": true,
+            "delete": true,
+            "columns": [
+                {
+                    "caption": "Bereich",
+                    "name": "Group",
+                    "width": "140px",
+                    "add": "Licht",
+                    "edit": { "type": "ValidationTextBox" }
+                },
+                {
+                    "caption": "Bezeichnung (Visu-Name)",
+                    "name": "Label",
+                    "width": "220px",
+                    "add": "",
+                    "edit": { "type": "ValidationTextBox" }
+                },
+                {
+                    "caption": "Variable (Wert/Dimmen)",
+                    "name": "VariableID",
+                    "width": "260px",
+                    "add": 0,
+                    "edit": { "type": "SelectVariable" }
+                },
+                {
+                    "caption": "An/Aus dazu (optional)",
+                    "name": "SwitchID",
+                    "width": "260px",
+                    "add": 0,
+                    "edit": { "type": "SelectVariable" }
+                }
+            ]
+        },
+        {
+            "type": "ValidationTextBox",
+            "name": "ContactHint",
+            "caption": "Hinweis im Editor (neue Szenen / Anpassungen)",
+            "width": "100%"
+        },
+        {
             "type": "ValidationTextBox",
             "name": "Partitions",
             "caption": "Raumteilung (optional, JSON – siehe README)",
@@ -57,7 +106,7 @@
     "actions": [
         {
             "type": "Label",
-            "caption": "Der Kunde bearbeitet unter /hook/<Name> die Wert-Aktionen der Ablaufpläne. Speichern schreibt direkt in den Plan."
+            "caption": "Der Kunde bearbeitet unter /hook/<Name> die Wert-Aktionen der Ablaufpläne, nimmt Geräte aus der Freigabeliste auf und verwaltet Zeitautomatiken. Neue Szenen legt nur FACE an."
         }
     ],
     "status": []

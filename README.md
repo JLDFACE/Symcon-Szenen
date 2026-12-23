@@ -8,7 +8,7 @@ IP-Symcon-Modul: kundenseitig editierbare Szenen über eine lokale Web-Oberfläc
 - Abruf aus Skripten: `FSE_CallScene($InstanzID, 'Szenenname');`
 - Ist-Zustand als Szene speichern: `FSE_SaveCurrent($InstanzID, 'Szenenname');`
 
-Konfiguration der Instanz: HookName, PIN, Liste „Szene → Ablaufplan“.
+Konfiguration der Instanz: HookName, Passwort (PIN), API-Key, Liste „Szene → Ablaufplan“, Freigabeliste, Hinweistext.
 
 ## Szenen je Raum und Raumteilung
 
@@ -70,3 +70,45 @@ Der Kunde stellt das Licht in der Visu ein und speichert den Ist-Zustand in eine
 wer am Wandtaster dimmt, landet nicht in der Szene.
 
 Erkannte Ablaufplan-Aktionen: „Auf Wert schalten“ (auch die Varianten für Darstellungen wie Farbtemperatur und für Farben), „Auf Prozentwert dimmen“ und „Schalten“ (Bool mit Profil).
+
+## Geräte hinzufügen (Freigabeliste)
+
+In der Liste **„Freigabeliste“** stehen die Geräte, die der Kunde selbst in Szenen aufnehmen und wieder ganz
+herausnehmen darf: Bereich, Bezeichnung (der Name aus der Visu), die Variable und optional eine zugehörige
+An/Aus-Variable (z. B. KNX-Dimmwert + E/A). Die Bezeichnung ersetzt im Editor die Beschriftung, auch für Ziele,
+die FACE schon in die Szene gelegt hat.
+
+- Aufnehmen: Startwert ist der Ist-Wert; eine An/Aus-Variable kommt mit (an, wenn der Dimmwert > 0).
+- Nur schaltbare Variablen (mit Aktion) lassen sich aufnehmen – sonst würde der Ablaufplan still scheitern.
+- Entfernen geht nur für Geräte der Freigabeliste und nur auf der obersten Ebene des Plans (Bedingungen = FACE-Logik).
+- Aktionsart: Bool → „Schalten“, Farbe → „Farbe“, Zahl mit Bereich ohne Assoziationen → „Auf Prozentwert dimmen“,
+  sonst „Auf Wert schalten“.
+- Neue Szenen legt nur FACE an; der Editor zeigt dazu den **Hinweistext** (Eigenschaft ContactHint).
+
+## Zeitautomatiken
+
+Der Kunde legt im Reiter **„Zeitautomatik“** Einträge an: Name, Szene, Uhrzeit, Wochentage, aktiv. Ein Timer prüft
+alle 20 s; fällige Einträge rufen ihre Szene ab (je Minute höchstens einmal). Gespeichert im Attribut der Instanz.
+Skriptaufruf: `FSE_RunSchedules($InstanzID);` (läuft sonst automatisch).
+
+## Schnittstelle (API)
+
+Basis: `/hook/<HookName>/api/…`. Anmeldung: Basic-Auth mit dem Passwort **oder** Header `X-API-Key: <Key>`
+bzw. `Authorization: Bearer <Key>`. JSON rein und raus, Fehler mit `{"ok":false,"error":"…"}`.
+
+| Methode | Pfad | Inhalt |
+|---|---|---|
+| GET  | `api/scenes` | Szenennamen |
+| GET  | `api/config` | Szenen mit Zielen, Freigabeliste, Zeitautomatiken, Hinweis |
+| GET  | `api/current?scene=…` | Ist-Werte der Ziele einer Szene |
+| POST | `api/call` | `{"scene":"Abend"}` – Szene abrufen |
+| POST | `api/save` | `{"scene":"…","values":{"<varID>":<Wert>},"disabled":[<varID>…]}` |
+| POST | `api/test` | wie save, schaltet nur live, speichert nicht |
+| GET  | `api/catalog` | Freigabeliste `[{group,label,variableId}]` |
+| POST | `api/add` | `{"scene":"…","variableId":123,"value":80}` (value optional) |
+| POST | `api/remove` | `{"scene":"…","variableId":123}` |
+| GET  | `api/schedules` | Zeitautomatiken |
+| POST | `api/schedules` | `{"schedule":{"id"?,"name","scene","time":"HH:MM","days":[1..7],"active"}}` – ohne id = neu |
+| POST | `api/schedules/delete` | `{"id":"z…"}` |
+
+Dimmwerte immer in Prozent (0–100), Wochentage 1 = Montag … 7 = Sonntag.

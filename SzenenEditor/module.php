@@ -23,6 +23,20 @@ class SzenenEditor extends IPSModule
 
         $this->RegisterPropertyString('HookName', 'szenen');
         $this->RegisterPropertyString('PIN', '');
+        // Schlüssel für Fremdsysteme: Header "X-API-Key: <Key>" oder "Authorization: Bearer <Key>" (nur /api/…)
+        $this->RegisterPropertyString('ApiKey', '');
+
+        // Freigabeliste: Geräte, die der Kunde selbst in Szenen aufnehmen und wieder herausnehmen darf.
+        // [{ "Group": "Licht", "Label": "Theke", "VariableID": 19083, "SwitchID": 24397 }, ...]
+        // Label = Name wie in der Visu; SwitchID optional (An/Aus zum Dimmwert, z. B. KNX-E/A).
+        $this->RegisterPropertyString('Catalog', '[]');
+        $this->RegisterPropertyString('ContactHint',
+            'Für neue Szenen oder weitere Anpassungen wenden Sie sich bitte an FACE: 02572 93240 · info@face-gmbh.com');
+
+        // Zeitautomatiken des Kunden: [{ id, name, scene, time "HH:MM", days [1..7, 1 = Montag], active }]
+        $this->RegisterAttributeString('Schedules', '[]');
+        $this->RegisterAttributeString('ScheduleLast', '{}');
+        $this->RegisterTimer('ScheduleTick', 0, 'FSE_RunSchedules($_IPS[\'TARGET\']);');
 
         // Szenen: [{ "Scene": "Kochen", "PlanID": 55725 }, ...] — PlanID ist ein Ablaufplan (ScriptType 1)
         $this->RegisterPropertyString('Plans', '[]');
@@ -61,6 +75,8 @@ class SzenenEditor extends IPSModule
         parent::ApplyChanges();
 
         $this->MaintainVisuVariables();
+        // 20 s: jede Minute wird sicher zweimal geprüft, eine Zeitautomatik fällt nie durch
+        $this->SetTimerInterval('ScheduleTick', 20000);
 
         if (IPS_GetKernelRunlevel() !== KR_READY) {
             $this->RegisterMessage(0, IPS_KERNELSTARTED);
@@ -116,6 +132,38 @@ class SzenenEditor extends IPSModule
         return true;
     }
 
+    /**
+     * Zeitautomatiken prüfen (Timer alle 20 s): fällige, aktive Einträge rufen ihre Szene ab.
+     * Je Eintrag und Minute höchstens einmal.
+     */
+    public function RunSchedules(): void
+    {
+        $now   = time();
+        $hm    = date('H:i', $now);
+        $dow   = (int)date('N', $now);
+        $stamp = date('Y-m-d H:i', $now);
+        $last  = json_decode($this->ReadAttributeString('ScheduleLast'), true) ?: [];
+        $fired = false;
+        foreach ($this->GetScheduleList() as $s) {
+            if (!$s['active'] || $s['time'] !== $hm || !in_array($dow, $s['days'], true)) {
+                continue;
+            }
+            if (($last[$s['id']] ?? '') === $stamp) {
+                continue;
+            }
+            $last[$s['id']] = $stamp;
+            $fired = true;
+            $ok = $this->CallScene($s['scene']);
+            $this->SendDebug('Zeitautomatik', $s['name'] . ' -> ' . $s['scene'] . ($ok ? '' : ' (Szene fehlt)'), 0);
+        }
+        if ($fired) {
+            // nur noch existierende Einträge merken
+            $ids  = array_column($this->GetScheduleList(), 'id');
+            $last = array_intersect_key($last, array_flip($ids));
+            $this->WriteAttributeString('ScheduleLast', json_encode($last));
+        }
+    }
+
     public function RequestAction($Ident, $Value)
     {
         switch ($Ident) {
@@ -151,7 +199,7 @@ class SzenenEditor extends IPSModule
         $route = trim(substr($path, strlen($base)), '/');
         $method = $_SERVER['REQUEST_METHOD'];
 
-        if (!$this->CheckAuth()) {
+        if (!$this->CheckAuth(strncmp($route, 'api/', 4) === 0)) {
             header('WWW-Authenticate: Basic realm="Szenen-Editor"');
             http_response_code(401);
             echo 'Anmeldung erforderlich';
@@ -222,20 +270,334 @@ class SzenenEditor extends IPSModule
             return;
         }
 
+        // ---- Geräte aus der Freigabeliste in eine Szene aufnehmen / herausnehmen
+        if ($route === 'api/add' && $method === 'POST') {
+            $body = $this->JsonBody();
+            $err = $this->AddToScene((string)($body['scene'] ?? ''), (int)($body['variableId'] ?? 0), $body['value'] ?? null);
+            $this->JsonOut($err === '' ? ['ok' => true] : ['ok' => false, 'error' => $err], $err === '' ? 200 : 400);
+            return;
+        }
+        if ($route === 'api/remove' && $method === 'POST') {
+            $body = $this->JsonBody();
+            $err = $this->RemoveFromScene((string)($body['scene'] ?? ''), (int)($body['variableId'] ?? 0));
+            $this->JsonOut($err === '' ? ['ok' => true] : ['ok' => false, 'error' => $err], $err === '' ? 200 : 400);
+            return;
+        }
+        if ($route === 'api/catalog' && $method === 'GET') {
+            $this->JsonOut(['ok' => true, 'catalog' => $this->CatalogForClient()]);
+            return;
+        }
+        if ($route === 'api/scenes' && $method === 'GET') {
+            $this->JsonOut(['ok' => true, 'scenes' => $this->SceneNames()]);
+            return;
+        }
+
+        // ---- Zeitautomatiken
+        if ($route === 'api/schedules' && $method === 'GET') {
+            $this->JsonOut(['ok' => true, 'schedules' => $this->GetScheduleList()]);
+            return;
+        }
+        if ($route === 'api/schedules' && $method === 'POST') {
+            $body = $this->JsonBody();
+            $res = $this->SaveSchedule(is_array($body['schedule'] ?? null) ? $body['schedule'] : $body);
+            $this->JsonOut($res, $res['ok'] ? 200 : 400);
+            return;
+        }
+        if ($route === 'api/schedules/delete' && $method === 'POST') {
+            $body = $this->JsonBody();
+            $ok = $this->DeleteSchedule((string)($body['id'] ?? ''));
+            $this->JsonOut($ok ? ['ok' => true] : ['ok' => false, 'error' => 'Zeitautomatik nicht gefunden'], $ok ? 200 : 404);
+            return;
+        }
+
         http_response_code(404);
         echo 'Nicht gefunden';
     }
 
+    private function JsonBody(): array
+    {
+        $b = json_decode((string)file_get_contents('php://input'), true);
+        return is_array($b) ? $b : [];
+    }
+
+    private function JsonOut(array $data, int $code = 200): void
+    {
+        http_response_code($code);
+        header('Content-Type: application/json; charset=utf-8');
+        echo json_encode($data, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
+    }
+
     // ---------------------------------------------------------------- intern
 
-    private function CheckAuth(): bool
+    /**
+     * Zugang: Webseite per Basic-Auth (PIN), Schnittstelle zusätzlich per API-Key.
+     * Ohne PIN und ohne Key ist alles offen (Altverhalten). PIN/Key niemals per SendDebug loggen!
+     */
+    private function CheckAuth(bool $apiRoute): bool
     {
         $pin = $this->ReadPropertyString('PIN');
-        if ($pin === '') {
+        $key = $this->ReadPropertyString('ApiKey');
+        if ($pin === '' && $key === '') {
             return true;
         }
-        // PIN niemals per SendDebug loggen!
-        return isset($_SERVER['PHP_AUTH_PW']) && hash_equals($pin, $_SERVER['PHP_AUTH_PW']);
+        if ($apiRoute && $key !== '') {
+            $given = (string)($_SERVER['HTTP_X_API_KEY'] ?? '');
+            $auth  = (string)($_SERVER['HTTP_AUTHORIZATION'] ?? '');
+            if ($given === '' && stripos($auth, 'Bearer ') === 0) {
+                $given = trim(substr($auth, 7));
+            }
+            if ($given !== '' && hash_equals($key, $given)) {
+                return true;
+            }
+        }
+        return $pin !== '' && isset($_SERVER['PHP_AUTH_PW']) && hash_equals($pin, (string)$_SERVER['PHP_AUTH_PW']);
+    }
+
+    // ------------------------------------------------------------ Freigabeliste
+
+    /** Freigegebene Geräte: { varID: { group, label, role: "main"|"switch", main, switch } } — nur existierende Variablen. */
+    private ?array $catalogCache = null;
+
+    private function CatalogMap(): array
+    {
+        if ($this->catalogCache !== null) {
+            return $this->catalogCache;
+        }
+        $map = [];
+        foreach (json_decode($this->ReadPropertyString('Catalog'), true) ?: [] as $row) {
+            $main = (int)($row['VariableID'] ?? 0);
+            if ($main <= 0 || !IPS_VariableExists($main)) {
+                continue;
+            }
+            $sw = (int)($row['SwitchID'] ?? 0);
+            if ($sw > 0 && !IPS_VariableExists($sw)) {
+                $sw = 0;
+            }
+            $label = trim((string)($row['Label'] ?? '')) ?: IPS_GetName($main);
+            $group = trim((string)($row['Group'] ?? '')) ?: 'Weitere';
+            $map[$main] = ['group' => $group, 'label' => $label, 'role' => 'main', 'main' => $main, 'switch' => $sw];
+            if ($sw > 0 && !isset($map[$sw])) {
+                $map[$sw] = ['group' => $group, 'label' => $label . ' an/aus', 'role' => 'switch', 'main' => $main, 'switch' => $sw];
+            }
+        }
+        return $this->catalogCache = $map;
+    }
+
+    /** Freigabeliste fürs Frontend/API: [{ group, label, variableId }] in der Reihenfolge der Liste. */
+    private function CatalogForClient(): array
+    {
+        $out = [];
+        foreach ($this->CatalogMap() as $varID => $c) {
+            if ($c['role'] === 'main') {
+                $out[] = ['group' => $c['group'], 'label' => $c['label'], 'variableId' => $varID];
+            }
+        }
+        return $out;
+    }
+
+    /** Eine Variable ist nur in eine Szene aufnehmbar, wenn sie schaltbar ist (sonst scheitert der Plan still). */
+    private function IsSwitchable(int $varID): bool
+    {
+        $v = IPS_GetVariable($varID);
+        return $v['VariableAction'] > 0 || $v['VariableCustomAction'] > 0;
+    }
+
+    /** Ablaufplan-Aktion für eine Variable bauen; $value in Editor-Einheiten (Dimmer in %). */
+    private function BuildAction(int $varID, $value): array
+    {
+        $var     = IPS_GetVariable($varID);
+        $profile = $var['VariableCustomProfile'] !== '' ? $var['VariableCustomProfile'] : $var['VariableProfile'];
+        $p       = ($profile !== '' && IPS_VariableProfileExists($profile)) ? IPS_GetVariableProfile($profile) : null;
+        $id      = 'fse_' . $varID . '_' . substr(md5(uniqid('', true)), 0, 6);
+        $type    = $var['VariableType'];
+
+        if ($type === VARIABLETYPE_BOOLEAN) {
+            return ['id' => $id, 'actionID' => $profile !== '' ? self::ACTION_SWITCH : self::ACTION_SET_VALUE,
+                    'parameters' => ['TARGET' => $varID, 'VALUE' => (bool)$value]];
+        }
+        if (stripos($profile, 'HexColor') !== false) {
+            return ['id' => $id, 'actionID' => self::ACTION_SET_COLOR, 'parameters' => ['TARGET' => $varID, 'VALUE' => (int)$value]];
+        }
+        $numeric = $type === VARIABLETYPE_INTEGER || $type === VARIABLETYPE_FLOAT;
+        if ($numeric && $p !== null && count($p['Associations']) === 0 && $p['MaxValue'] > $p['MinValue']) {
+            return ['id' => $id, 'actionID' => self::ACTION_DIM,
+                    'parameters' => ['TARGET' => $varID, 'PERCENT_VALUE' => max(0, min(100, (int)round((float)$value)))]];
+        }
+        return ['id' => $id, 'actionID' => self::ACTION_SET_VALUE,
+                'parameters' => ['TARGET' => $varID, 'VALUE' => $this->CastForVariable($varID, $value)]];
+    }
+
+    /** Startwert für ein neu aufgenommenes Gerät: Ist-Wert (Dimmer in %). */
+    private function DefaultValue(int $varID, array $action)
+    {
+        $v = GetValue($varID);
+        return $action['actionID'] === self::ACTION_DIM ? $this->ToPercent($varID, (float)$v) : $v;
+    }
+
+    /**
+     * Gerät aus der Freigabeliste in eine Szene aufnehmen (samt zugehörigem An/Aus).
+     * Ist es dort nur geparkt (abgewählt), wird es wieder aktiviert.
+     */
+    private function AddToScene(string $scene, int $varID, $value): string
+    {
+        $planID = $this->GetPlanID($scene);
+        if ($planID === 0) {
+            return 'Szene nicht gefunden';
+        }
+        $cat = $this->CatalogMap();
+        if (!isset($cat[$varID]) || $cat[$varID]['role'] !== 'main') {
+            return 'Dieses Gerät ist nicht freigegeben';
+        }
+        $plan = json_decode(IPS_GetScriptContent($planID), true);
+        if (!is_array($plan) || !isset($plan['actions'])) {
+            return 'Szene nicht lesbar';
+        }
+        $targets  = $this->CollectPlanTargets($planID);
+        $stashAll = json_decode($this->ReadAttributeString('DisabledActions'), true) ?: [];
+        $stash    = $stashAll[$scene] ?? [];
+
+        $ids = array_filter([$varID, $cat[$varID]['switch']]);
+        $added = 0;
+        foreach ($ids as $id) {
+            if (isset($targets[$id])) {
+                continue; // schon in der Szene
+            }
+            if (!$this->IsSwitchable($id)) {
+                return 'Gerät „' . $cat[$varID]['label'] . '“ ist nicht schaltbar';
+            }
+            if (isset($stash[(string)$id])) { // geparkt -> zurückholen
+                $action = $stash[(string)$id];
+                unset($stash[(string)$id]);
+            } else {
+                $action = $this->BuildAction($id, 0);
+                $v = ($id === $varID && $value !== null) ? $value : $this->DefaultValue($id, $action);
+                if ($id !== $varID && $value !== null && IPS_GetVariable($id)['VariableType'] === VARIABLETYPE_BOOLEAN) {
+                    $v = (float)$value > 0; // An/Aus folgt dem Dimmwert
+                }
+                $action = $this->WithValue($action, $action['actionID'] === self::ACTION_DIM ? $v : $this->CastForVariable($id, $v));
+            }
+            $plan['actions'][] = $action;
+            $added++;
+        }
+        if ($added === 0) {
+            return 'Gerät ist schon in der Szene';
+        }
+        $stashAll[$scene] = $stash;
+        $this->WriteAttributeString('DisabledActions', json_encode($stashAll));
+        IPS_SetScriptContent($planID, json_encode($plan, JSON_PRETTY_PRINT | JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES));
+        return '';
+    }
+
+    /** Gerät aus der Freigabeliste ganz aus einer Szene entfernen (samt An/Aus und Parkplatz). */
+    private function RemoveFromScene(string $scene, int $varID): string
+    {
+        $planID = $this->GetPlanID($scene);
+        if ($planID === 0) {
+            return 'Szene nicht gefunden';
+        }
+        $cat = $this->CatalogMap();
+        if (!isset($cat[$varID])) {
+            return 'Dieses Gerät kann nur FACE aus der Szene entfernen';
+        }
+        $ids  = array_flip(array_filter([$cat[$varID]['main'], $cat[$varID]['switch']]));
+        $plan = json_decode(IPS_GetScriptContent($planID), true);
+        if (!is_array($plan) || !isset($plan['actions'])) {
+            return 'Szene nicht lesbar';
+        }
+        $before = count($plan['actions']);
+        // nur oberste Ebene: verschachtelte Bedingungen sind Ablauf-Logik von FACE
+        $plan['actions'] = array_values(array_filter($plan['actions'], function ($a) use ($ids) {
+            $info = $this->ValueActionInfo($a);
+            return $info === null || !isset($ids[$info['target']]);
+        }));
+        $stashAll = json_decode($this->ReadAttributeString('DisabledActions'), true) ?: [];
+        $parked = 0;
+        foreach (array_keys($ids) as $id) {
+            if (isset($stashAll[$scene][(string)$id])) {
+                unset($stashAll[$scene][(string)$id]);
+                $parked++;
+            }
+        }
+        if ($before === count($plan['actions']) && $parked === 0) {
+            return 'Gerät ist nicht in der Szene';
+        }
+        $this->WriteAttributeString('DisabledActions', json_encode($stashAll));
+        IPS_SetScriptContent($planID, json_encode($plan, JSON_PRETTY_PRINT | JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES));
+        return '';
+    }
+
+    // ------------------------------------------------------------ Zeitautomatiken
+
+    /** Gespeicherte Zeitautomatiken, bereinigt. */
+    private function GetScheduleList(): array
+    {
+        $out = [];
+        foreach (json_decode($this->ReadAttributeString('Schedules'), true) ?: [] as $s) {
+            if (!is_array($s) || !isset($s['id'])) {
+                continue;
+            }
+            $out[] = [
+                'id'     => (string)$s['id'],
+                'name'   => (string)($s['name'] ?? ''),
+                'scene'  => (string)($s['scene'] ?? ''),
+                'time'   => (string)($s['time'] ?? ''),
+                'days'   => array_values(array_map('intval', (array)($s['days'] ?? []))),
+                'active' => (bool)($s['active'] ?? false)
+            ];
+        }
+        return $out;
+    }
+
+    /** Zeitautomatik anlegen (ohne id) oder ändern. Liefert { ok, schedule } bzw. { ok:false, error }. */
+    private function SaveSchedule(array $in): array
+    {
+        $name  = trim((string)($in['name'] ?? ''));
+        $scene = (string)($in['scene'] ?? '');
+        $time  = trim((string)($in['time'] ?? ''));
+        $days  = array_values(array_unique(array_map('intval', (array)($in['days'] ?? []))));
+        sort($days);
+        if ($name === '' || mb_strlen($name) > 40) {
+            return ['ok' => false, 'error' => 'Name fehlt oder ist zu lang (max. 40 Zeichen)'];
+        }
+        if ($this->GetPlanID($scene) === 0) {
+            return ['ok' => false, 'error' => 'Szene nicht gefunden'];
+        }
+        if (!preg_match('/^([01]\d|2[0-3]):[0-5]\d$/', $time)) {
+            return ['ok' => false, 'error' => 'Uhrzeit im Format HH:MM angeben'];
+        }
+        if (count($days) === 0 || min($days) < 1 || max($days) > 7) {
+            return ['ok' => false, 'error' => 'Mindestens einen Wochentag wählen (1 = Montag … 7 = Sonntag)'];
+        }
+        $list = $this->GetScheduleList();
+        $id   = trim((string)($in['id'] ?? ''));
+        $s = ['id' => $id, 'name' => $name, 'scene' => $scene, 'time' => $time, 'days' => $days,
+              'active' => array_key_exists('active', $in) ? (bool)$in['active'] : true];
+        if ($id === '') {
+            if (count($list) >= 50) {
+                return ['ok' => false, 'error' => 'Höchstens 50 Zeitautomatiken'];
+            }
+            $s['id'] = 'z' . bin2hex(random_bytes(4));
+            $list[] = $s;
+        } else {
+            $pos = array_search($id, array_column($list, 'id'), true);
+            if ($pos === false) {
+                return ['ok' => false, 'error' => 'Zeitautomatik nicht gefunden'];
+            }
+            $list[$pos] = $s;
+        }
+        $this->WriteAttributeString('Schedules', json_encode($list, JSON_UNESCAPED_UNICODE));
+        return ['ok' => true, 'schedule' => $s];
+    }
+
+    private function DeleteSchedule(string $id): bool
+    {
+        $list = $this->GetScheduleList();
+        $new  = array_values(array_filter($list, fn($s) => $s['id'] !== $id));
+        if (count($new) === count($list)) {
+            return false;
+        }
+        $this->WriteAttributeString('Schedules', json_encode($new, JSON_UNESCAPED_UNICODE));
+        return true;
     }
 
     private function GetPlanID(string $scene): int
@@ -539,7 +901,14 @@ class SzenenEditor extends IPSModule
 
         $partitions = json_decode($this->ReadPropertyString('Partitions'), true);
 
-        return ['title' => $title, 'scenes' => $scenes, 'partitions' => is_array($partitions) ? $partitions : null];
+        return [
+            'title'      => $title,
+            'scenes'     => $scenes,
+            'partitions' => is_array($partitions) ? $partitions : null,
+            'catalog'    => $this->CatalogForClient(),
+            'schedules'  => $this->GetScheduleList(),
+            'hint'       => $this->ReadPropertyString('ContactHint')
+        ];
     }
 
     /** Ein Ziel fürs Frontend beschreiben (Label, Typ, Profilgrenzen). */
@@ -548,8 +917,10 @@ class SzenenEditor extends IPSModule
         $var     = IPS_GetVariable($varID);
         $profile = $var['VariableCustomProfile'] !== '' ? $var['VariableCustomProfile'] : $var['VariableProfile'];
 
-        // Label: Beschreibung der Variable (Objekt-Info), sonst ihr Name, bei generischem "Value" der des Geräts
-        $label = trim(IPS_GetObject($varID)['ObjectInfo']);
+        // Label: Name aus der Freigabeliste (= Visu-Name), sonst Objekt-Info, sonst Variablenname,
+        // bei generischem "Value" der des Geräts
+        $cat   = $this->CatalogMap();
+        $label = isset($cat[$varID]) ? $cat[$varID]['label'] : trim(IPS_GetObject($varID)['ObjectInfo']);
         if ($label === '') {
             $label = IPS_GetName($varID);
             if (strcasecmp($label, 'Value') === 0) {
@@ -563,7 +934,9 @@ class SzenenEditor extends IPSModule
             'varType'    => $var['VariableType'],
             'value'      => $value,
             'enabled'    => $enabled,
-            'type'       => 'auto'
+            'type'       => 'auto',
+            // vom Kunden ganz entfernbar: nur Geräte aus der Freigabeliste (Hauptvariable)
+            'removable'  => isset($cat[$varID]) && $cat[$varID]['role'] === 'main'
         ];
         if ($actionID === self::ACTION_DIM) {
             $target['type'] = 'dim';

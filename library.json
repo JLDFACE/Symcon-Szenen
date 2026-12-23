@@ -3,9 +3,9 @@
     "author": "FACE Communication-Equipment GmbH",
     "name": "FACE SzenenEditor",
     "title": "FACE SzenenEditor",
-    "description": "Kundenseitig editierbare Lichtszenen über lokale Web-UI (WebHook)",
+    "description": "Kundenseitig editierbare Szenen und Zeitautomatiken über lokale Web-UI und API (WebHook)",
     "url": "https://github.com/JLDFACE/Symcon-Szenen",
-    "version": "0.5",
-    "build": 5,
+    "version": "0.6",
+    "build": 6,
     "date": 0
 }
